@@ -1,12 +1,10 @@
-import serial, time, math, atexit, signal
+import serial, time, math, atexit, signal, traceback
 import multiprocessing as mp
 from multiprocessing import shared_memory as mp_shared_memory
 from multiprocessing.synchronize import Event, Lock
 import numpy as np
 # import pygame # Imported in main to prevent re-import in child process
 
-PORT = "COM15"
-BAUDRATE = 460800
 WHITE = (255, 255, 255)
 BLACK = (0,0,0)
 GREEN = (0, 255, 0)
@@ -16,10 +14,10 @@ BACKGROUND_COLOR = BLACK
 
 SCALING_FACTOR = 0.1
 
-SHM_NAME = "LIDAR_DATA"
 
-BUFFER_SHAPE = (700, 3)
-DTYPE = np.float32
+
+
+
 
 screen = None
 
@@ -30,7 +28,8 @@ grid_length_mm = 10_000 # mm
 
 
 class RPLidar:
-    # RPLIDAR Packet sytax:
+    # Only support for ONE instance right now
+    # region: RPLIDAR Packet sytax:
     # 5 bytes
     # b[0]:
     #   b[0][0]: Start bit (1 if first reading after passing 0 degrees else 0
@@ -49,12 +48,23 @@ class RPLidar:
     # Quality value: 0-63 (0 if  invalid reading/no return)
     # Angle value: transmitted as 1/64th degrees (max value: 360*64 - 1)
     # Distance value: transmitted as 1/4th mm's (0 if did not return/invalid reading) (Practical range: 50mm to 12,000mm)
+    # endregion
+
+    PORT = "COM15"
+    BAUDRATE = 460800
+    SHM_NAME = "LIDAR_DATA"
+    BUFFER_SHAPE = (700, 3)
+    BUFFER_SIZE: int = int(np.prod(BUFFER_SHAPE) * np.dtype(np.float32).itemsize)
+    # head, tail, count, write_count (np.int64)
+    METADATA_SIZE: int = 4 * np.dtype(np.int64).itemsize
+
     def __init__(self):
-        self.BUFFER_SIZE = int(np.prod(BUFFER_SHAPE) * np.dtype(DTYPE).itemsize)
+        self.shm: mp_shared_memory.SharedMemory | None = self.create_shared_memory(RPLidar.SHM_NAME, RPLidar.BUFFER_SIZE + RPLidar.METADATA_SIZE)
 
-        self.shm: mp_shared_memory.SharedMemory | None = self.create_shared_memory(SHM_NAME, self.BUFFER_SIZE)
+        # Stores: [0]: write_idx, [1]: tail_idx, [2]: count, [3]: write_count
+        self.metadata: np.ndarray[tuple[int], np.dtype[np.float32]] = np.ndarray((4,), dtype=np.int64, buffer=self.shm.buf) # Requires Lock
+        self.data: np.ndarray[tuple[int, int], np.dtype[np.float32]] = np.ndarray(RPLidar.BUFFER_SHAPE, dtype=np.float32, buffer=self.shm.buf, offset=RPLidar.METADATA_SIZE) # Requires Lock
 
-        self.data: np.ndarray[tuple[int, int], np.dtype[np.float32]] = np.ndarray(BUFFER_SHAPE, dtype=DTYPE, buffer=self.shm.buf)
         self.data.fill(0)
 
         self.lock = mp.Lock()
@@ -64,7 +74,8 @@ class RPLidar:
         self.proc = mp.Process(target=RPLidar.serial_reader, args=(self.shm.name, self.lock, self.shut_down_event, self.data_stream_active_event))
         self.proc.start()
 
-        atexit.register(self.free_shared_memory) # Just in case, even though context manager handles it
+        # Just in case, even though context manager handles it
+        atexit.register(self.free_shared_memory)
     def __enter__(self):
         return self
 
@@ -87,16 +98,21 @@ class RPLidar:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         parent = mp.parent_process()
         shm = mp_shared_memory.SharedMemory(name=name, create=False)
-        data: np.ndarray[tuple[int, int], np.dtype[np.float32]] = np.ndarray(BUFFER_SHAPE, DTYPE, buffer=shm.buf)
+
+        # Stores: [0]: write_idx, [1]: tail_idx, [2]: count, [3]: write_count
+        metadata: np.ndarray[tuple[int], np.dtype[np.int64]] = np.ndarray((4,), np.int64, buffer=shm.buf) # Requires Lock
+        data: np.ndarray[tuple[int, int], np.dtype[np.float32]] = np.ndarray(RPLidar.BUFFER_SHAPE, np.float32, buffer=shm.buf, offset=RPLidar.METADATA_SIZE) # Requires Lock
+
         ser: serial.Serial | None = None
-        index: int = 0
+        last_angle: float | None = None
+
         incoming_bytes = bytearray()
         try: # Ensures clean shutdown if error occurs
             while not shut_down_event.is_set() and (parent is None or parent.is_alive()): # continously read serial
                 if ser is None: # if serial is not connected
                     data_stream_active_event.clear()
                     try: # Try to reconnect and catch SerialException if failed
-                        ser = serial.Serial(port=PORT, baudrate=BAUDRATE, timeout=0)
+                        ser = serial.Serial(port=RPLidar.PORT, baudrate=RPLidar.BAUDRATE, timeout=0)
 
                         ser.write(b"\xA5\x25")
                         time.sleep(.2)
@@ -104,15 +120,25 @@ class RPLidar:
                         ser.write(b"\xA5\x20")
                         time.sleep(0.1)
                         # Catch 7-byte descriptor on startup: "A5 5A 05 00 00 40 81"
+                        # TODO: Ensure all startup bytes are caught by validating recieved bytes
                         ser.read(7)
 
                     except serial.SerialException:
-                        print(f"Unable to connect to {PORT}. Retrying...")
-                        time.sleep(2)
+                        print(f"Unable to connect to {RPLidar.PORT}. Retrying...")
+                        RPLidar.close_serial(ser)
                         ser = None
+                        time.sleep(2)
                         continue
 
+
+                    incoming_bytes = bytearray()
+                    b = bytes()
+                    with lock:
+                        metadata[ : 3] = 0
+
+                    last_angle = None
                     data_stream_active_event.set()
+
 
                 try:
                     b = ser.read(4096) # Read all data available (Chunking to improve speed)
@@ -122,14 +148,16 @@ class RPLidar:
                     RPLidar.close_serial(ser)
                     ser = None
                     print("Serial port disconnected")
-                    incoming_bytes = bytearray()
-                    b = bytes()
-                    print("Deleted stored bytes")
+
                     print("Attempting to reconnect...")
                     continue
 
                 incoming_bytes += b
                 batch: list[tuple[float, float, float]] = []
+                batch_tail: int = 0
+                batch_last_angle: float | None = None
+
+                # TODO: Implement watchdog for silent or malfunctioning lidar
                 byte_index = 0
                 while byte_index + 5 <= len(incoming_bytes):
                     # Decode and validate packet
@@ -153,33 +181,107 @@ class RPLidar:
 
                     distance = float((incoming_bytes[byte_index + 3]) | (incoming_bytes[byte_index + 4] << 8))/4
                     if (distance < 30 or distance > 12_000) and distance != 0:
-                        print(f"WARNING: Distance ({distance:.3f}) is out of expected range (50-12,000)")
+                        print(f"WARNING: Distance ({distance:.3f}) is out of expected range (30-12,000)")
 
+
+                    if last_angle is None:
+                        last_angle = angle
+                    if batch_last_angle is None:
+                        batch_last_angle = angle
+
+                    if (angle-last_angle) % 360 > 355:
+                        print("RPLidar experienced backward jitter. Skipping data point")
+                        byte_index += 5
+                        continue
 
                     # Chunk data in local buffer to avoid aquiring lock in a tight loop
                     batch.append((quality, angle, distance))
                     byte_index += 5
 
+
+                    # Updates batch_tail to make sure batch[batch_tail:] holds close to 360 degrees | Checks if the angle at batch tail is in (last_angle, angle]
+                    dist_to_tail = (batch[batch_tail][1] - batch_last_angle) % 360
+                    angle_diff = (angle-batch_last_angle) % 360
+                    while dist_to_tail <= angle_diff and dist_to_tail > 0: # > 0 check for keeping batch_tail the same during startup
+                        batch_tail += 1
+                        dist_to_tail = (batch[batch_tail][1] - batch_last_angle) % 360
+
+                    last_angle = angle
+                    batch_last_angle = angle
+
                 if batch:
-                    n = len(batch)
-                    if n >= BUFFER_SHAPE[0]:
-                        batch = batch[-BUFFER_SHAPE[0]:] # Don't need to consider the length of deleted points because alignment is arbitary
-                        n = len(batch)
                     with lock:
-                        if index + n > BUFFER_SHAPE[0]:
-                            data[index:] = batch[ : BUFFER_SHAPE[0]-index]
-                            data[:index+n-BUFFER_SHAPE[0]] = batch[BUFFER_SHAPE[0]-index : ]
+                        if batch_tail != 0:
+                            if len(batch)-batch_tail > data.shape[0]:
+                                raise IndexError("RPLidar.serial_reader(): Too many points in 360 scan to write to buffer. Increase the size of shared memory")
+                            data[ : len(batch)-batch_tail] = batch[batch_tail : ]
+
+                            # Update write_idx
+                            metadata[0] = len(batch)-batch_tail if len(batch) - batch_tail < data.shape[0] else 0
+                            # Update read_idx
+                            metadata[1] = 0
+                            # Update count
+                            metadata[2] = len(batch) - batch_tail
+                            # Update write_count
+                            metadata[3] += len(batch)
+
                         else:
-                            data[index:index+n] = batch
-                    index = (index + n) % BUFFER_SHAPE[0]
+                            # Check if buffer can hold updated points
+                            #    Find points to delete
+                            #    Find new size
+                            # Add to buffer
+                            valid_old_points = metadata[2]
+
+                            # Find new read_idx
+                            if metadata[2] == 0:
+                                new_read_idx = metadata[1]
+                            else:
+                                # Find new_read_idx by looping back from write_idx until point of overlap with new data
+                                new_read_idx = (metadata[0] - 1) % data.shape[0]
+                                batch_start_angle = batch[0][1]
+                                batch_end_angle = batch[-1][1]
+                                batch_sweep = (batch_end_angle - batch_start_angle) % 360
+                                valid_old_points = 1
+                                while True:
+                                    if (batch_start_angle - data[new_read_idx][1]) % 360 + batch_sweep >= 360:
+                                        valid_old_points -= 1
+                                        new_read_idx = (new_read_idx + 1) % data.shape[0]
+                                        break
+                                    if new_read_idx == metadata[1]:
+                                        break
+
+                                    new_read_idx = (new_read_idx - 1) % data.shape[0]
+                                    valid_old_points += 1
+
+                                # # Update metadata count to reflect removal of data points
+                                # metadata[2] = valid_old_points
+
+                            if valid_old_points + len(batch) > data.shape[0]:
+                                # TODO: Handle better: Cut off old data to make it fit
+                                raise IndexError("RPLidar.serial_reader: Amount of data in 360 scan too large for buffer. Increase shared memory")
+
+                            if metadata[0] + len(batch) > data.shape[0]:
+                                # Split write between end and beginning of buffer
+                                data[metadata[0] : ] = batch[ : data.shape[0] - metadata[0]]
+                                data[ : len(batch) - data.shape[0] + metadata[0]] = batch[data.shape[0] - metadata[0] : ]
+                            else:
+                                # Can fit all new data before hitting end of buffer
+                                data[metadata[0] : metadata[0] + len(batch)] = batch
+
+                            metadata[0] = (metadata[0] + len(batch)) % data.shape[0]
+                            metadata[1] = new_read_idx
+                            metadata[2] = valid_old_points + len(batch)
+                            metadata[3] += len(batch)
 
                 del incoming_bytes[:byte_index]
                 time.sleep(0.01)
         except Exception as e:
             print("UNEXPECTED ERROR:", e)
+            traceback.print_exc()
         finally:
             print("Process shutting down...")
             RPLidar.close_serial(ser)
+            data_stream_active_event.clear()
             shm.close()
             print("Process gracefully ended")
 
@@ -194,10 +296,28 @@ class RPLidar:
     def is_active(self):
         return self.data_stream_active_event.is_set()
 
-    def get_data(self):
-        """Returns the 700 most recent points in circular buffer order (chronological except across the wrap-around seam; arbitrary start angle)."""
+    def get_all_data(self):
+        """Returns the most recent 360-degree scan of points (chronological order; arbitrary start angle)"""
         with self.lock:
-            return self.data.copy()
+            _ , read_idx, count, _ = map(int, self.metadata)
+            return_idx = (read_idx + np.arange(count)) % RPLidar.BUFFER_SHAPE[0]
+
+            return self.data[return_idx] # Indexing with list causes auto copy
+
+    def get_unseen_data(self) -> tuple[np.ndarray[tuple[int, int], np.dtype[np.float32]], int]:
+        """Returns the most recent points that haven't been sent before from this function (up to 360 degrees) (chronological order; arbitrary start angle)"""
+
+        # TODO: Change for support with multiple consumers
+        if not hasattr(self, "cursor"):
+            self.cursor = 0
+        with self.lock:
+            write_idx, _ , count, write_count = map(int, self.metadata)
+            send_length = min(count, write_count-self.cursor)
+            return_idx = (write_idx - np.arange(send_length, 0, -1)) % RPLidar.BUFFER_SHAPE[0]
+            missed = write_count - self.cursor - send_length
+            self.cursor = write_count
+            # Indexing with list causes auto copy
+            return self.data[return_idx], missed
 
     def free_shared_memory(self):
         if self.shm is not None:
@@ -224,6 +344,7 @@ def main(lidar: RPLidar):
     screen = pygame.display.set_mode((window_size, window_size), pygame.SCALED)
     grid_surface = pygame.Surface((grid_subdivisions, grid_subdivisions), depth=24)
     pygame.display.set_caption("LIDAR C1 Stream Viewer")
+    clock = pygame.time.Clock()
     pygame.draw.circle(screen, RED, (window_size/2, window_size/2), 5)
 
     grid: np.ndarray[tuple[int, int], np.dtype[np.float32]] = np.zeros((grid_subdivisions, grid_subdivisions), np.float32) # [y, x] ordering; top left is [0,0]; values: 0-1
@@ -235,8 +356,10 @@ def main(lidar: RPLidar):
             if event.type == pygame.QUIT:
                 running = False
         screen.fill(BACKGROUND_COLOR)
-        pygame.draw.circle(screen, RED, (window_size/2, window_size/2), 5)
-        data = lidar.get_data()
+        data, missed = lidar.get_unseen_data()
+        if missed:
+            print(missed)
+
         for quality, angle, distance in data:
             quality, angle, distance = float(quality), float(angle), float(distance)
             if distance == 0 or quality == 0:
@@ -250,8 +373,6 @@ def main(lidar: RPLidar):
             if i_x in range(grid_subdivisions) and i_y in range(grid_subdivisions):
                 grid[i_y, i_x] = 1
 
-        # pygame.display.flip()
-        # time.sleep(0.5)
         rgba[:,:,:3] = (grid[:,:,None] * 255).astype(np.uint8)
         rgba[:,:,3] = 255
         grid_surface = pygame.image.frombuffer(rgba.tobytes(), (grid_subdivisions, grid_subdivisions), "RGBA")
@@ -262,7 +383,7 @@ def main(lidar: RPLidar):
 
 
         pygame.display.flip()
-        time.sleep(0.2)
+        dt = clock.tick(60) / 1000
 
 if __name__ == "__main__":
     with RPLidar() as lidar:
