@@ -144,7 +144,9 @@ class RPLidar:
 
 
                 try:
-                    b = ser.read(4096) # Read all data available (Chunking to improve speed)
+                    b = ser.read(ser.in_waiting) # Read all data available (Chunking to improve speed)
+                    # if len(b) > 2500:
+                    #     print(f"Serial burst experienced: {len(b)} bytes ({len(b)//5} packets)")
                     # print(b)
                 except serial.SerialException as e:
                     print("ERROR READING SERIAL:", e)
@@ -360,8 +362,8 @@ def main(lidar: RPLidar):
                 running = False
         screen.fill(BACKGROUND_COLOR)
         data, missed = lidar.get_unseen_data()
-        if missed:
-            print(f"Missed Points: {missed} at time {time.time()-start_time}s")
+        # if missed:
+        #     print(f"Missed Points: {missed} at time {time.time()-start_time:.2f}s")
 
         for quality, angle, distance in data:
             quality, angle, distance = float(quality), float(angle), float(distance)
